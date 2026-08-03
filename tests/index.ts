@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	decodeSlackRoute,
+	encodeSlackRoute,
+	parseSlackConfirmation,
+	resolveSlackSelection,
+} from "../src/adapters/slack.js";
+import {
 	buildGatewayHealthUrl,
 	createGatewayStatusReport,
 	fetchGatewayHealth,
@@ -121,6 +127,19 @@ assert.equal(parseGatewayPid("-1"), null);
 assert.equal(parseGatewayPid("0"), null);
 assert.equal(parseGatewayPid("1.5"), null);
 assert.equal(parseGatewayPid(String(Number.MAX_SAFE_INTEGER + 1)), null);
+assert.equal(encodeSlackRoute("C123"), "C123");
+assert.equal(encodeSlackRoute("C123", "1712345678.123456"), "C123|1712345678.123456");
+assert.deepEqual(decodeSlackRoute("C123"), { channelId: "C123" });
+assert.deepEqual(decodeSlackRoute("C123|1712345678.123456"), {
+	channelId: "C123",
+	threadTs: "1712345678.123456",
+});
+assert.equal(parseSlackConfirmation(" approved "), true);
+assert.equal(parseSlackConfirmation("DENY"), false);
+assert.equal(parseSlackConfirmation("maybe"), undefined);
+assert.equal(resolveSlackSelection("2", ["First", "Second"]), "Second");
+assert.equal(resolveSlackSelection("second", ["First", "Second"]), "Second");
+assert.equal(resolveSlackSelection("3", ["First", "Second"]), undefined);
 assert.deepEqual(normalizeGatewayHealthConfig({}), {
 	host: "localhost",
 	port: 3847,

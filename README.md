@@ -95,8 +95,9 @@ Configuration lives at `~/.pi/gateway/config.json`:
     },
     "slack": {
       "enabled": true,
-      "webhookUrl": "https://...",
-      "botToken": "optional-bot-token"
+      "webhookUrl": "https://...",  // optional, outbound-only fallback
+      "botToken": "xoxb-...",
+      "appToken": "xapp-..."        // enables two-way Socket Mode
     },
     "whatsapp": {
       "enabled": true,
@@ -122,6 +123,19 @@ The gateway auto-detects the mode based on whether `webhookUrl` is set:
 | Omitted | **Long polling** | The gateway opens a persistent connection to Telegram's `getUpdates` endpoint (30s timeout). Telegram holds it open and returns immediately when a message arrives — near-real-time, no public URL needed. |
 
 Both modes are real-time. Long polling is NOT interval-based — it keeps one connection alive at all times.
+
+### Slack: two-way Socket Mode
+
+For full two-way Slack messaging, enable Socket Mode in your Slack app and configure both tokens:
+
+- `botToken`: bot OAuth token (`xoxb-...`)
+- `appToken`: app-level token (`xapp-...`) with the `connections:write` scope
+
+Recommended bot OAuth scopes are `chat:write`, `app_mentions:read`, `channels:history`, `groups:history`, `im:history`, and `mpim:history`. Subscribe the bot to `app_mention` and `message.im`; optionally subscribe to `message.channels`, `message.groups`, and `message.mpim` if the bot should receive non-mention messages there.
+
+Channel messages are answered in threads. Direct messages are answered directly. The adapter acknowledges Socket Mode envelopes immediately, reconnects with exponential backoff, and ignores messages sent by the bot itself. A `webhookUrl` without `appToken` remains outbound-only.
+
+Pi RPC dialogs are presented as concise Slack messages rather than raw CLI output. For confirmations, reply with `yes`, `no`, `approve`, or `deny`. For selections, reply with an option number or its exact text. Input and editor prompts accept the next reply in the same thread. Tool output and TUI-only rendering are not copied to Slack.
 
 ## Security
 
