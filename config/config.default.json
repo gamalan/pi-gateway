@@ -40,7 +40,8 @@
     "slack": {
       "enabled": false,
       "webhookUrl": "",
-      "botToken": ""
+      "botToken": "",
+      "appToken": ""
     },
     "whatsapp": {
       "enabled": false,

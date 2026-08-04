@@ -1,313 +1,564 @@
 /**
- * Slack Adapter - Hermes-style Slack platform adapter
- * 
- * Features:
- * - Incoming webhooks (outbound only)
- * - Web API (with bot token)
- * - Slash command support
- * - Block Kit support
+ * Slack adapter with outbound webhook/Web API support and two-way Socket Mode.
  */
 
-import { BaseAdapter, type PlatformMessage, type PlatformConfig } from "./base.js";
+import { WebSocket, type RawData } from "ws";
+import {
+	BaseAdapter,
+	type InteractivePrompt,
+	type PlatformConfig,
+	type PlatformMessage,
+} from "./base.js";
 import { logger } from "../logger.js";
 
+const SLACK_ROUTE_SEPARATOR = "|";
+const INITIAL_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+
 export interface SlackConfig extends PlatformConfig {
-  platform: "slack";
-  webhookUrl?: string;
-  botToken?: string;
-  signingSecret?: string;
-  teamId?: string;
-  defaultChannel?: string;
+	platform: "slack";
+	webhookUrl?: string;
+	botToken?: string;
+	/** App-level token (xapp-...) with connections:write. */
+	appToken?: string;
+	signingSecret?: string;
+	teamId?: string;
+	defaultChannel?: string;
 }
 
-interface SlackMessage {
-  type: string;
-  channel?: string;
-  user?: string;
-  username?: string;
-  text: string;
-  ts: string;
-  thread_ts?: string;
+interface SlackApiResponse {
+	ok: boolean;
+	error?: string;
+	team_id?: string;
+	user_id?: string;
+	url?: string;
+}
+
+interface SlackEvent {
+	type?: string;
+	subtype?: string;
+	bot_id?: string;
+	channel?: string;
+	channel_type?: string;
+	user?: string;
+	text?: string;
+	ts?: string;
+	thread_ts?: string;
+	event_ts?: string;
+	client_msg_id?: string;
+	team?: string;
+}
+
+interface SocketModeEnvelope {
+	envelope_id?: string;
+	type?: string;
+	reason?: string;
+	payload?: {
+		type?: string;
+		team_id?: string;
+		event?: SlackEvent;
+	};
+}
+
+/** Preserve a Slack thread in the platform channel id used by gateway sessions. */
+export function encodeSlackRoute(channelId: string, threadTs?: string): string {
+	return threadTs ? `${channelId}${SLACK_ROUTE_SEPARATOR}${threadTs}` : channelId;
+}
+
+/** Split the gateway session route back into Slack API channel/thread fields. */
+export function decodeSlackRoute(route: string): {
+	channelId: string;
+	threadTs?: string;
+} {
+	const separatorIndex = route.indexOf(SLACK_ROUTE_SEPARATOR);
+	if (separatorIndex < 0) return { channelId: route };
+
+	const channelId = route.slice(0, separatorIndex);
+	const threadTs = route.slice(separatorIndex + SLACK_ROUTE_SEPARATOR.length);
+	return threadTs ? { channelId, threadTs } : { channelId };
+}
+
+export function parseSlackConfirmation(content: string): boolean | undefined {
+	const normalized = content.trim().toLowerCase();
+	if (["y", "yes", "approve", "approved", "confirm", "confirmed"].includes(normalized)) {
+		return true;
+	}
+	if (["n", "no", "deny", "denied", "reject", "rejected"].includes(normalized)) {
+		return false;
+	}
+	return undefined;
+}
+
+export function resolveSlackSelection(
+	content: string,
+	options: string[],
+): string | undefined {
+	const trimmed = content.trim();
+	const selectedNumber = Number.parseInt(trimmed, 10);
+	if (
+		Number.isInteger(selectedNumber) &&
+		selectedNumber >= 1 &&
+		selectedNumber <= options.length
+	) {
+		return options[selectedNumber - 1];
+	}
+	return options.find((option) => option.toLowerCase() === trimmed.toLowerCase());
 }
 
 export class SlackAdapter extends BaseAdapter {
-  readonly platform = "slack" as const;
-  config: SlackConfig;
-  
-  private connected = false;
+	readonly platform = "slack" as const;
+	config: SlackConfig;
 
-  constructor(config: SlackConfig) {
-    super();
-    this.config = {
-      enabled: true,
-      platform: "slack",
-      ...config,
-    };
-  }
+	private connected = false;
+	private botUserId?: string;
+	private socket: WebSocket | null = null;
+	private reconnectTimer: NodeJS.Timeout | null = null;
+	private reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+	private pendingInteractions = new Map<
+		string,
+		{
+			requestId: string;
+			messageId: string;
+			method: InteractivePrompt["method"];
+			options?: string[];
+		}
+	>();
 
-  async initialize(): Promise<void> {
-    if (this.config.botToken) {
-      // Test bot token
-      const response = await this.apiRequest("auth.test", { method: "POST" });
-      const data = await response.json() as { ok: boolean; team_id?: string };
-      
-      if (!data.ok) {
-        throw new Error(`Slack auth failed: ${data}`);
-      }
-      
-      logger.info(`[Slack] Bot initialized for team: ${data.team_id}`);
-    } else if (this.config.webhookUrl) {
-      logger.info("[Slack] Using webhook mode (outbound only)");
-    } else {
-      throw new Error("Slack requires either botToken or webhookUrl");
-    }
-  }
+	constructor(config: SlackConfig) {
+		super();
+		this.config = {
+			enabled: true,
+			platform: "slack",
+			...config,
+		};
+	}
 
-  private async apiRequest(endpoint: string, options: RequestInit = {}): Promise<Response> {
-    const url = `https://slack.com/api/${endpoint}`;
-    return fetch(url, {
-      ...options,
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${this.config.botToken}`,
-        ...options.headers,
-      },
-    });
-  }
+	async initialize(): Promise<void> {
+		if (this.config.appToken && !this.config.botToken) {
+			throw new Error("Slack Socket Mode requires botToken as well as appToken");
+		}
 
-  async start(callbacks): Promise<void> {
-    await super.start(callbacks);
-    this.connected = true;
-    
-    if (!this.config.botToken && !this.config.webhookUrl) {
-      logger.warn("[Slack] No credentials configured - adapter is outbound-only");
-    }
-  }
+		if (this.config.botToken) {
+			const response = await this.apiRequest("auth.test", { method: "POST" });
+			const data = (await response.json()) as SlackApiResponse;
+			if (!data.ok) {
+				throw new Error(`Slack auth failed: ${data.error || "unknown error"}`);
+			}
 
-  async stop(): Promise<void> {
-    this.connected = false;
-    await super.stop();
-  }
+			this.botUserId = data.user_id;
+			logger.info(`[Slack] Bot initialized for team: ${data.team_id}`);
+		} else if (this.config.webhookUrl) {
+			logger.info("[Slack] Using webhook mode (outbound only)");
+		} else {
+			throw new Error("Slack requires botToken or webhookUrl");
+		}
+	}
 
-  async sendMessage(channelId: string, content: string): Promise<string> {
-    // Try webhook first if available
-    if (this.config.webhookUrl) {
-      const payload = {
-        text: content,
-        ...(channelId && channelId.startsWith("#") ? { channel: channelId } : {}),
-      };
+	private async apiRequest(
+		endpoint: string,
+		options: RequestInit = {},
+	): Promise<Response> {
+		const url = `https://slack.com/api/${endpoint}`;
+		return fetch(url, {
+			...options,
+			headers: {
+				"Content-Type": "application/json; charset=utf-8",
+				Authorization: `Bearer ${this.config.botToken}`,
+				...options.headers,
+			},
+		});
+	}
 
-      const response = await fetch(this.config.webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+	async start(callbacks: Parameters<BaseAdapter["start"]>[0]): Promise<void> {
+		await super.start(callbacks);
 
-      if (!response.ok) {
-        throw new Error(`Slack webhook failed: ${response.status}`);
-      }
+		if (!this.config.appToken) {
+			this.connected = true;
+			logger.info("[Slack] Started in outbound-only mode");
+			return;
+		}
 
-      return `webhook-${Date.now()}`;
-    }
+		try {
+			await this.connectSocketMode();
+		} catch (error) {
+			await super.stop();
+			throw error;
+		}
+	}
 
-    // Use Web API if we have a bot token
-    if (this.config.botToken) {
-      const response = await this.apiRequest("chat.postMessage", {
-        method: "POST",
-        body: JSON.stringify({
-          channel: channelId,
-          text: content,
-        }),
-      });
+	async stop(): Promise<void> {
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		this.connected = false;
+		const socket = this.socket;
+		this.socket = null;
+		if (socket && socket.readyState < WebSocket.CLOSING) {
+			socket.close(1000, "Gateway stopped");
+		}
+		await super.stop();
+	}
 
-      const data = await response.json() as { ok: boolean; ts?: string; error?: string };
+	private async openSocketModeUrl(): Promise<string> {
+		const response = await fetch("https://slack.com/api/apps.connections.open", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${this.config.appToken}`,
+				"Content-Type": "application/x-www-form-urlencoded",
+			},
+		});
+		const data = (await response.json()) as SlackApiResponse;
+		if (!response.ok || !data.ok || !data.url) {
+			throw new Error(
+				`Slack Socket Mode connection failed: ${data.error || response.status}`,
+			);
+		}
+		return data.url;
+	}
 
-      if (!data.ok) {
-        throw new Error(`Slack API error: ${data.error}`);
-      }
+	private async connectSocketMode(): Promise<void> {
+		const socketUrl = await this.openSocketModeUrl();
+		if (!this.running) return;
 
-      return data.ts || String(Date.now());
-    }
+		await new Promise<void>((resolve, reject) => {
+			const socket = new WebSocket(socketUrl);
+			this.socket = socket;
+			let opened = false;
 
-    throw new Error("No Slack credentials configured");
-  }
+			socket.once("open", () => {
+				opened = true;
+				this.connected = true;
+				this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+				logger.info("[Slack] Socket Mode connected");
+				resolve();
+			});
 
-  async postMessage(channelId: string, content: string, blocks?: any[]): Promise<string> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required for rich messages");
-    }
+			socket.on("message", (data: RawData) => {
+				this.handleSocketMessage(socket, data);
+			});
 
-    const body: Record<string, any> = {
-      channel: channelId,
-      text: content,
-    };
+			socket.on("error", (error) => {
+				logger.error("[Slack] Socket Mode error:", error);
+				if (!opened) reject(error);
+			});
 
-    if (blocks) {
-      body.blocks = blocks;
-    }
+			socket.once("close", (code, reason) => {
+				if (this.socket === socket) {
+					this.socket = null;
+					this.connected = false;
+				}
+				logger.warn(
+					`[Slack] Socket Mode disconnected (${code}${reason.length ? `: ${reason.toString()}` : ""})`,
+				);
+				if (!opened) reject(new Error(`Slack Socket Mode closed (${code})`));
+				if (this.running) this.scheduleReconnect();
+			});
+		});
+	}
 
-    const response = await this.apiRequest("chat.postMessage", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+	private scheduleReconnect(): void {
+		if (this.reconnectTimer || !this.running) return;
+		const delay = this.reconnectDelayMs;
+		this.reconnectDelayMs = Math.min(
+			this.reconnectDelayMs * 2,
+			MAX_RECONNECT_DELAY_MS,
+		);
+		logger.info(`[Slack] Reconnecting Socket Mode in ${delay}ms`);
+		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			this.connectSocketMode().catch((error) => {
+				logger.error("[Slack] Socket Mode reconnect failed:", error);
+				this.scheduleReconnect();
+			});
+		}, delay);
+	}
 
-    const data = await response.json() as { ok: boolean; ts?: string; error?: string };
+	private handleSocketMessage(socket: WebSocket, raw: RawData): void {
+		let envelope: SocketModeEnvelope;
+		try {
+			envelope = JSON.parse(raw.toString()) as SocketModeEnvelope;
+		} catch (error) {
+			logger.warn("[Slack] Ignoring invalid Socket Mode payload", error);
+			return;
+		}
 
-    if (!data.ok) {
-      throw new Error(`Slack API error: ${data.error}`);
-    }
+		// Slack requires every envelope to be acknowledged within three seconds.
+		if (envelope.envelope_id && socket.readyState === WebSocket.OPEN) {
+			socket.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
+		}
 
-    return data.ts || String(Date.now());
-  }
+		if (envelope.type === "disconnect") {
+			logger.info(
+				`[Slack] Socket Mode refresh requested: ${envelope.reason || "unknown"}`,
+			);
+			socket.close(1000, "Slack requested reconnect");
+			return;
+		}
 
-  async replyToThread(channelId: string, threadTs: string, content: string): Promise<string> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required for threaded replies");
-    }
+		if (envelope.type !== "events_api" || !envelope.payload?.event) return;
+		void this.handleIncomingEvent(envelope.payload.event, envelope.payload.team_id);
+	}
 
-    const response = await this.apiRequest("chat.postMessage", {
-      method: "POST",
-      body: JSON.stringify({
-        channel: channelId,
-        text: content,
-        thread_ts: threadTs,
-      }),
-    });
+	async sendMessage(route: string, content: string): Promise<string> {
+		const { channelId, threadTs } = decodeSlackRoute(route);
 
-    const data = await response.json() as { ok: boolean; ts?: string; error?: string };
+		// Prefer the Web API when available because it supports threads and editing.
+		if (this.config.botToken) {
+			const response = await this.apiRequest("chat.postMessage", {
+				method: "POST",
+				body: JSON.stringify({
+					channel: channelId,
+					text: content,
+					...(threadTs ? { thread_ts: threadTs } : {}),
+				}),
+			});
+			const data = (await response.json()) as SlackApiResponse & { ts?: string };
+			if (!data.ok) throw new Error(`Slack API error: ${data.error}`);
+			return data.ts || String(Date.now());
+		}
 
-    if (!data.ok) {
-      throw new Error(`Slack API error: ${data.error}`);
-    }
+		if (this.config.webhookUrl) {
+			const response = await fetch(this.config.webhookUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					text: content,
+					...(channelId.startsWith("#") ? { channel: channelId } : {}),
+				}),
+			});
+			if (!response.ok) throw new Error(`Slack webhook failed: ${response.status}`);
+			return `webhook-${Date.now()}`;
+		}
 
-    return data.ts || String(Date.now());
-  }
+		throw new Error("No Slack credentials configured");
+	}
 
-  async editMessage(channelId: string, messageTs: string, content: string): Promise<void> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required for editing");
-    }
+	async sendInteractive(
+		route: string,
+		prompt: InteractivePrompt,
+	): Promise<{ messageId: string }> {
+		const lines = [`*${prompt.title}*`];
+		if (prompt.message) lines.push(prompt.message);
 
-    await this.apiRequest("chat.update", {
-      method: "POST",
-      body: JSON.stringify({
-        channel: channelId,
-        ts: messageTs,
-        text: content,
-      }),
-    });
-  }
+		switch (prompt.method) {
+			case "confirm":
+				lines.push("Reply with `yes` or `no`.");
+				break;
+			case "select":
+				if (prompt.options?.length) {
+					lines.push(
+						prompt.options.map((option, index) => `${index + 1}. ${option}`).join("\n"),
+					);
+				}
+				lines.push("Reply with an option number or its exact text.");
+				break;
+			case "input":
+			case "editor":
+				if (prompt.placeholder) lines.push(`_${prompt.placeholder}_`);
+				if (prompt.prefill) lines.push(`\`\`\`\n${prompt.prefill}\n\`\`\``);
+				lines.push("Reply in this thread with your answer.");
+				break;
+			default:
+				break;
+		}
 
-  async deleteMessage(channelId: string, messageTs: string): Promise<void> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required for deletion");
-    }
+		const messageId = await this.sendMessage(route, lines.filter(Boolean).join("\n\n"));
+		if (["confirm", "select", "input", "editor"].includes(prompt.method)) {
+			this.pendingInteractions.set(route, {
+				requestId: prompt.requestId,
+				messageId,
+				method: prompt.method,
+				options: prompt.options,
+			});
+		}
+		return { messageId };
+	}
 
-    await this.apiRequest("chat.delete", {
-      method: "POST",
-      body: JSON.stringify({
-        channel: channelId,
-        ts: messageTs,
-      }),
-    });
-  }
+	async cleanupInteractive(route: string, messageId: string): Promise<void> {
+		const pending = this.pendingInteractions.get(route);
+		if (pending?.messageId === messageId) this.pendingInteractions.delete(route);
+	}
 
-  async setTyping(channelId: string, isTyping: boolean): Promise<void> {
-    if (!this.config.botToken) return;
+	private async handleInteractiveReply(route: string, content: string): Promise<boolean> {
+		const pending = this.pendingInteractions.get(route);
+		if (!pending || !this.callbacks?.onInteractiveResponse) return false;
 
-    await this.apiRequest("chat.postEphemeral", {
-      method: "POST",
-      body: JSON.stringify({
-        channel: channelId,
-        text: isTyping ? "_typing_" : "",
-      }),
-    });
-  }
+		if (pending.method === "confirm") {
+			const confirmed = parseSlackConfirmation(content);
+			if (confirmed === undefined) {
+				await this.sendMessage(route, "Please reply with `yes` or `no`.");
+				return true;
+			}
+			this.pendingInteractions.delete(route);
+			this.callbacks.onInteractiveResponse({
+				requestId: pending.requestId,
+				confirmed,
+			});
+			return true;
+		}
 
-  async getChannelInfo(channelId: string): Promise<{
-    id: string;
-    name: string;
-    numMembers: number;
-    topic: string;
-  } | null> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required");
-    }
+		if (pending.method === "select" && pending.options?.length) {
+			const selected = resolveSlackSelection(content, pending.options);
+			if (!selected) {
+				await this.sendMessage(route, "Please reply with a listed option number or exact text.");
+				return true;
+			}
+			this.pendingInteractions.delete(route);
+			this.callbacks.onInteractiveResponse({
+				requestId: pending.requestId,
+				value: selected,
+			});
+			return true;
+		}
 
-    const response = await this.apiRequest("conversations.info", {
-      method: "POST",
-      body: JSON.stringify({ channel: channelId }),
-    });
+		this.pendingInteractions.delete(route);
+		this.callbacks.onInteractiveResponse({
+			requestId: pending.requestId,
+			value: content,
+		});
+		return true;
+	}
 
-    const data = await response.json() as { 
-      ok: boolean; 
-      channel?: { 
-        id: string; 
-        name: string; 
-        num_members: number; 
-        topic?: { value: string };
-      };
-    };
+	async postMessage(route: string, content: string, blocks?: unknown[]): Promise<string> {
+		if (!this.config.botToken) throw new Error("Bot token required for rich messages");
+		const { channelId, threadTs } = decodeSlackRoute(route);
+		const response = await this.apiRequest("chat.postMessage", {
+			method: "POST",
+			body: JSON.stringify({
+				channel: channelId,
+				text: content,
+				...(blocks ? { blocks } : {}),
+				...(threadTs ? { thread_ts: threadTs } : {}),
+			}),
+		});
+		const data = (await response.json()) as SlackApiResponse & { ts?: string };
+		if (!data.ok) throw new Error(`Slack API error: ${data.error}`);
+		return data.ts || String(Date.now());
+	}
 
-    if (!data.ok || !data.channel) {
-      return null;
-    }
+	async replyToThread(
+		channelId: string,
+		threadTs: string,
+		content: string,
+	): Promise<string> {
+		return this.sendMessage(encodeSlackRoute(channelId, threadTs), content);
+	}
 
-    return {
-      id: data.channel.id,
-      name: data.channel.name,
-      numMembers: data.channel.num_members,
-      topic: data.channel.topic?.value || "",
-    };
-  }
+	async editMessage(route: string, messageTs: string, content: string): Promise<void> {
+		if (!this.config.botToken) throw new Error("Bot token required for editing");
+		const { channelId } = decodeSlackRoute(route);
+		const response = await this.apiRequest("chat.update", {
+			method: "POST",
+			body: JSON.stringify({ channel: channelId, ts: messageTs, text: content }),
+		});
+		const data = (await response.json()) as SlackApiResponse;
+		if (!data.ok) throw new Error(`Slack API error: ${data.error}`);
+	}
 
-  async listChannels(): Promise<Array<{ id: string; name: string }>> {
-    if (!this.config.botToken) {
-      throw new Error("Bot token required");
-    }
+	async deleteMessage(route: string, messageTs: string): Promise<void> {
+		if (!this.config.botToken) throw new Error("Bot token required for deletion");
+		const { channelId } = decodeSlackRoute(route);
+		const response = await this.apiRequest("chat.delete", {
+			method: "POST",
+			body: JSON.stringify({ channel: channelId, ts: messageTs }),
+		});
+		const data = (await response.json()) as SlackApiResponse;
+		if (!data.ok) throw new Error(`Slack API error: ${data.error}`);
+	}
 
-    const response = await this.apiRequest("conversations.list", {
-      method: "POST",
-      body: JSON.stringify({ types: "public_channel,private_channel" }),
-    });
+	async setTyping(_channelId: string, _isTyping: boolean): Promise<void> {
+		// Slack has no bot typing-indicator API. The gateway's placeholder message
+		// provides visible progress and is edited as the response streams.
+	}
 
-    const data = await response.json() as { 
-      ok: boolean; 
-      channels?: Array<{ id: string; name: string }>;
-    };
+	async getChannelInfo(route: string): Promise<{
+		id: string;
+		name: string;
+		numMembers: number;
+		topic: string;
+	} | null> {
+		if (!this.config.botToken) throw new Error("Bot token required");
+		const { channelId } = decodeSlackRoute(route);
+		const response = await this.apiRequest("conversations.info", {
+			method: "POST",
+			body: JSON.stringify({ channel: channelId }),
+		});
+		const data = (await response.json()) as SlackApiResponse & {
+			channel?: {
+				id: string;
+				name: string;
+				num_members: number;
+				topic?: { value: string };
+			};
+		};
+		if (!data.ok || !data.channel) return null;
+		return {
+			id: data.channel.id,
+			name: data.channel.name,
+			numMembers: data.channel.num_members,
+			topic: data.channel.topic?.value || "",
+		};
+	}
 
-    if (!data.ok) {
-      return [];
-    }
+	async listChannels(): Promise<Array<{ id: string; name: string }>> {
+		if (!this.config.botToken) throw new Error("Bot token required");
+		const response = await this.apiRequest("conversations.list", {
+			method: "POST",
+			body: JSON.stringify({ types: "public_channel,private_channel" }),
+		});
+		const data = (await response.json()) as SlackApiResponse & {
+			channels?: Array<{ id: string; name: string }>;
+		};
+		return data.ok ? data.channels || [] : [];
+	}
 
-    return (data.channels || []).map(c => ({ id: c.id, name: c.name }));
-  }
+	async getStatus(): Promise<{ connected: boolean; latency?: number }> {
+		return { connected: this.connected };
+	}
 
-  async getStatus(): Promise<{ connected: boolean; latency?: number }> {
-    return { 
-      connected: this.connected,
-      ...(this.config.botToken ? { mode: "api" } : { mode: "webhook" })
-    };
-  }
+	async handleIncomingEvent(event: SlackEvent, teamId?: string): Promise<void> {
+		if (event.type !== "message" && event.type !== "app_mention") return;
+		if (
+			event.subtype ||
+			event.bot_id ||
+			!event.channel ||
+			!event.user ||
+			!event.text ||
+			event.user === this.botUserId
+		) {
+			return;
+		}
 
-  // Handle incoming events (for WebSocket or Socket Mode)
-  async handleIncomingEvent(event: any): Promise<void> {
-    if (event.type === "message" && !event.subtype) {
-      const message: PlatformMessage = {
-        id: this.generateMessageId(),
-        platform: "slack",
-        channelId: event.channel,
-        userId: event.user,
-        content: event.text,
-        timestamp: parseFloat(event.ts) * 1000,
-        metadata: {
-          team: event.team,
-          threadTs: event.thread_ts,
-          username: event.username,
-        },
-      };
+		const isDirectMessage = event.channel_type === "im";
+		const threadTs = isDirectMessage
+			? event.thread_ts
+			: event.thread_ts || event.ts;
+		const content = this.botUserId
+			? event.text.replaceAll(`<@${this.botUserId}>`, "").trim()
+			: event.text.trim();
+		if (!content) return;
 
-      this.emitMessage(message);
-    }
-  }
+		const route = encodeSlackRoute(event.channel, threadTs);
+		if (await this.handleInteractiveReply(route, content)) return;
+
+		const message: PlatformMessage = {
+			id:
+				event.client_msg_id ||
+				event.event_ts ||
+				event.ts ||
+				this.generateMessageId(),
+			platform: "slack",
+			channelId: route,
+			userId: event.user,
+			content,
+			timestamp: event.ts ? Number.parseFloat(event.ts) * 1000 : Date.now(),
+			metadata: {
+				team: event.team || teamId,
+				threadTs,
+				channelType: event.channel_type,
+			},
+		};
+		await this.emitMessage(message);
+	}
 }

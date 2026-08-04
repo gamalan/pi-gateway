@@ -164,6 +164,8 @@ interface GatewayConfig {
 			enabled: boolean;
 			webhookUrl?: string;
 			botToken?: string;
+			/** Slack app-level token (xapp-...) used for two-way Socket Mode. */
+			appToken?: string;
 		};
 		whatsapp?: {
 			enabled: boolean;
@@ -1129,6 +1131,7 @@ async function initializeAdapters(): Promise<void> {
 				platform: "slack",
 				webhookUrl: config.platforms.slack.webhookUrl,
 				botToken: config.platforms.slack.botToken,
+				appToken: config.platforms.slack.appToken,
 			});
 			await slack.initialize();
 			await slack.start(adapterCallbacks);
